@@ -1,0 +1,397 @@
+# %%
+import scipy.integrate
+import numpy as np    
+import matplotlib.pyplot as plt
+import copy
+
+# %%
+class Parameters:
+    def __init__(self):
+        
+        #depth parameters
+        self.N = 50 #number of cells
+        self.H = 20 #total depth [m]
+        self.dz = self.H/self.N #grid spacing [m]
+        self.z_centers = np.linspace(self.dz/2, self.H - self.dz/2, self.N)
+        self.z_interfaces = np.linspace(0, self.H, self.N + 1)
+        self.z_sed = 0.05 #sediment depth [m]
+
+        #mixing parameters
+        self.zmix = 10.0 #depth of mixed layer [m]
+        self.zMixWinter = self.H #deepest mixing in winter [m]
+        self.zetamix = 2 #transition layer thickness [m]
+        self.Ksurface = 20.0 #surface diffusivity [m^2/day]
+        self.Kbottom = 2.0 #bottom diffusivity [m^2/day]
+        self.dt = 1 #time interval [day]
+        self.tmaxspring = 75 #time of maximum spring bloom [days]
+        self.zeta_maxstep = 4 #exponent for sine function
+
+        #light parameters
+        self.L_avg = 600 #average light intensity at the surface [umol photons/m2/s]
+        self.L_amp = 550 #variation of light [umol photons/m2/s]
+        self.L0 = 1400 #light concentration in summer [umol photons/m2/s]
+        self.kw = 0.15 #light attenuation coefficient by seawater [1/m]
+        self.kp = 0.05 #light attenuation by phytoplankton [m2/ mmol N]
+        self.kL = 60.0 #light halfsaturation constant [umol photons/m2/s]
+
+        #nutrient parameters
+        self.Nbot = 50 #concentration of nutrients in deep water [mmol N/m3]
+        self.kN = 0.7 #nutrient halfsaturation constant [mmol N/m3]
+
+        #Parameters for phytoplankton growth
+        self.P0 = 10.0 #initial concentration of phytoplankton [mmol N/m3]
+        self.gPmax = 1.5 #maximum growth rate [1/day]
+        self.mP = 0.25 #mortality rate [1/day]
+
+        #Parameters for zooplankton growth
+        self.Z0 = 1.0 #initial concentration of zooplankton [mmol N/m3]
+        self.gZmax = 0.7 #maximum grazing rate [1/day]
+        self.epsilon_resp = 0.3 #fraction of consumption used for respiration
+        self.epsilon_egest = 0.3 #fraction of consumption used for egestion
+        self.mZ = 0.2 #mortality rate [1/day]
+        self.kZ = 3.0 #zooplankton halfsaturation constant [umol N/m3]
+
+        #parameters for detitrus
+        self.wD = 5.0 #sinking velocity [m/day]
+        self.R = 0.05 #remineralization rate [1/day]
+
+        #parameters for oxygen
+        self.yP = 9 #mmol O2 produced per mmol N assimilated  [mol O2/mol N2]
+        self.yN = 6.625 #mmol O2 consumed per mmol N remineralized [mol O2/mol N2]
+        self.KO2_bot = 1 #oxygen mixing constant at bottom[m/day]
+        self.KO2_surf = 20 #oxygen exchange rate at surface [m/day]
+        self.O2_atm = 260 #concentration of oxygen at surface [mmol/m3]
+        self.KO2 = 100 #half satursation for O2 limitation [mmol O2/m3]
+
+        #parameters for sediment
+        self.r_aerob = 0.04 #aerob reminalization rate [1/day]
+        self.r_anerob = 0.005 #anerob reminalization rate [1/day]
+        self.kNv = 10 #nutrient exchange velocity [m/day]
+        self.kO2 = 100 #half saturation for O2 limitation [mmol O2/m3]
+
+# %%
+p = Parameters()
+
+# %%
+def light_profile(P, p, L0):
+    shading = np.cumsum(P) * p.dz * p.kp
+    light = L0 * np.exp(-p.kw * p.z_centers - shading)
+    no_dumping = L0 * np.exp(-p.kw * p.z_centers)
+    return light, no_dumping
+
+# %%
+def kappa_seasonal(t, p):
+    sin_term = np.sin(2 * np.pi * (t - p.tmaxspring) / 365)
+    first_term = (1 - sin_term)**p.zeta_maxstep
+    z_mixseason = 0.5*first_term*(p.zMixWinter-p.zmix)+p.zmix
+    kappa = 0.5*(1-np.tanh((p.z_interfaces-z_mixseason)/p.zetamix))*(p.Ksurface-p.Kbottom)+p.Kbottom
+    return kappa, z_mixseason
+
+# %%
+    #diffusion and advection
+def get_transport(species, p, kappa, flux_top = 0, flux_bottom=0, sinking_vel=0):
+    
+    J = np.zeros(p.N + 1)
+    Ja = sinking_vel * species # Advection
+    Jd = -kappa[1:-1] * (species[1:] - species[:-1]) / p.dz # Diffusion
+
+    J[1:-1] = Ja[:-1] + Jd
+    J[0] = flux_top
+    J[p.N] = flux_bottom
+
+    return -(J[1:] - J[:-1]) / p.dz
+
+# %%
+def full_system_derivatives(t, y, p, seasonal=True):
+    #y will be a flattened array of size (5 * p.N)
+    N = y[0 : p.N]
+    P = y[p.N : 2*p.N]
+    Z = y[2*p.N : 3*p.N]
+    D = y[3*p.N : 4*p.N]
+    O = y[4*p.N: 5*p.N]
+    Nsed = y[5*p.N]
+    Dsed = y[5*p.N+1]
+
+    #putting a condition if the simulation should be seasonal or focus on summer conditions
+    if seasonal==True:
+        #kappa
+        kappa_t, z_mix_t = kappa_seasonal(t, p)
+        #light
+        L0 = p.L_avg + p.L_amp * np.cos(2 * np.pi * (t - 174) / 365)
+    else:
+        #kappa
+        kappa_t = 0.5 * (1 - np.tanh((p.z_interfaces - p.zmix) / p.zetamix))*(p.Ksurface-p.Kbottom)+p.Kbottom
+        #light
+        L0 = p.L0
+
+    light, _ = light_profile(P, p, L0)
+    gP = p.gPmax*np.minimum(N/(N+p.kN),
+    light/(light+p.kL))
+    O2_limitation = O / (O + p.KO2)
+    gZ = p.gZmax * P / (P + p.kZ) * O2_limitation
+    gO2 = O[-1]/(O[-1]+p.kO2)
+
+    #changes in sediment
+    flux_N_bot = p.kNv*(N[-1]-Nsed)/p.z_sed
+    #this is a way of incorporating the input of nutrients
+    input_from_deep_ocean = p.kNv * (p.Nbot - Nsed)
+    dNsed = p.r_aerob*Dsed*gO2 + p.r_anerob*Dsed + flux_N_bot + input_from_deep_ocean
+    dDsed = D[-1]*p.wD - p.r_aerob*Dsed*gO2-p.r_anerob*Dsed
+
+    #NPZD Equations (Reaction terms)
+    #derivatives
+    dN = -gP*P + p.epsilon_resp*gZ*Z + p.R*D
+    dP = gP*P - gZ*Z - p.mP*P
+    dZ = (1 - p.epsilon_resp - p.epsilon_egest)*gZ*Z - p.mZ*Z
+    dD = p.mP*P + p.mZ*Z + p.epsilon_egest*gZ*Z - p.R*D
+    dO = p.yP*gP*P - p.yN*(p.epsilon_resp*gZ*Z + p.mP*P + p.mZ*Z + p.R*D)
+
+    #boundary conditions
+    flux_O_top = p.KO2_surf * (p.O2_atm - O[0])
+    flux_O_bot = p.r_aerob*Dsed*gO2*p.yN
+    flux_D_bottom = p.wD * D[-1]
+
+    #combining both biological term and transort
+    dNdt = dN + get_transport(N, p, kappa_t, flux_top = 0, flux_bottom=flux_N_bot)
+    dPdt = dP + get_transport(P, p, kappa_t)
+    dZdt = dZ + get_transport(Z, p, kappa_t)
+    dDdt = dD + get_transport(D, p, kappa_t, flux_top = 0, flux_bottom = flux_D_bottom, sinking_vel = p.wD)
+    dOdt = dO + get_transport(O, p, kappa_t, flux_top = flux_O_top, flux_bottom=flux_O_bot)
+
+    dydt = np.concatenate([dNdt, dPdt, dZdt, dDdt, dOdt, [dNsed], [dDsed]])
+
+    #prevents any concentration from being driven below zero
+    dydt = np.where((y <= 0) & (dydt < 0), 0, dydt)
+    return dydt
+
+# %%
+def check_conservation(p): #set all the mixing to 0
+    #creating a copy of parameters so I don't have to switch them back
+    p_temp = copy.deepcopy(p)
+    #setting mixing to 0
+    p_temp.kNb = 0
+    p_temp.kNv = 0
+    p_temp.wD = 0
+    p_temp.Ksurface = 0
+    p_temp.Kbottom = 0
+    #setting dummy variable to test if the model works
+    y_dummy = np.ones(5 * p_temp.N+2)
+    t_dummy = 0
+
+    dydt = full_system_derivatives(t_dummy, y_dummy, p_temp)
+
+    #since oxygen is not conserved since it is a gas, I will not conisder it in checking conservation
+    dNdt = dydt[0 : p.N]
+    dPdt = dydt[p.N : 2*p.N]
+    dZdt = dydt[2*p.N : 3*p.N]
+    dDdt = dydt[3*p.N : 4*p.N]
+
+    dNsed_dt = dydt[5*p.N]
+    dDsed_dt = dydt[5*p.N+1]
+
+    water_change = np.sum(dNdt + dPdt + dZdt + dDdt) * p.dz
+    sediment_change = (dNsed_dt + dDsed_dt) * p.z_sed
+    
+    total_change = water_change + sediment_change
+    
+    print("-" * 30)
+    print(f"CONSERVATION CHECK (Internal Reactions Only)")
+    print(f"Sum of d(N+P+Z+D)/dt: {total_change:.2e}")
+
+# %%
+def simulation(y0, p, days=365, seasonal=True):
+    t_span = (0, days)#year
+    time = np.linspace(0, days, days+1)
+    
+    sol = scipy.integrate.solve_ivp(
+        full_system_derivatives, 
+        t_span, 
+        y0, 
+        args=(p, seasonal), 
+        t_eval=time,
+        method="LSODA"
+    )
+    return sol
+
+# %%
+def nitrogen_conc(sol, p, title, day=None, seasonal=True):
+
+    #defining which day to use
+    if day==None:
+        idx = -1
+        day_label = sol.t[idx]
+    else:
+        idx = np.argmin(np.abs(sol.t - day))
+        day_label = sol.t[idx]
+
+    #extracting data at a specific time frame
+    y_at_t = sol.y[:, idx]
+    N_profile = y_at_t[0 : p.N]
+    P_profile = y_at_t[p.N : 2*p.N]
+    Z_profile = y_at_t[2*p.N : 3*p.N]
+    D_profile = y_at_t[3*p.N : 4*p.N]
+    O_profile = y_at_t[4*p.N : 5*p.N]
+
+    #for comparing plankton shading
+    if seasonal==True:
+        L0 = p.L_avg + p.L_amp * np.cos(2 * np.pi * (day_label - 174) / 365)
+    else:
+        L0 = p.L0
+
+    light_with_shading, light_no_shading = light_profile(P_profile, p, L0)
+
+    #for the limiting factors
+    nutrient_lim = N_profile / (N_profile + p.kN)
+    light_lim = light_with_shading / (light_with_shading + p.kL)
+
+    fig, ax = plt.subplots(1, 4, figsize=(20, 8), sharey=True)
+    fig.suptitle(f"Seasonal Snapshot: {title}", fontsize=16)
+
+    #biological plots
+    ax[0].plot(P_profile, p.z_centers, label="Phytoplankton (P)", color='green')
+    ax[0].plot(Z_profile, p.z_centers, label="Zooplankton (Z)", color='red')
+    ax[0].plot(D_profile, p.z_centers, label="Detritus (D)", color='brown', linestyle='--')
+    ax[0].set_title("Biological Components")
+    ax[0].set_xlabel("Concentration [$mmol/m^3$]")
+    ax[0].legend()
+
+    #nitrogen and oxygen
+    ax[1].plot(N_profile, p.z_centers, label="Nitrogen (N)", color='blue')
+    ax[1].plot(O_profile, p.z_centers, label="Oxygen (O2)", color='cyan')
+    ax[1].set_title("Nutrients and Oxygen")
+    ax[1].set_xlabel("Concentration [$mmol/m^3$]")
+    ax[1].legend()
+
+    #dumping and no dumping
+    ax[2].plot(light_no_shading, p.z_centers, 'k', label="No phytoplankton damping", linestyle='--')
+    ax[2].plot(light_with_shading, p.z_centers, 'gold', label="Phytoplankton damping")
+    ax[2].set_title("Light Profiles")
+    ax[2].set_xlabel("$\mu mol$ photons / $m^2s$")
+    ax[2].legend()
+
+    #limitation factors
+    ax[3].plot(nutrient_lim, p.z_centers, label="N-Limitation ($N/N+k_N$)", color='blue')
+    ax[3].plot(light_lim, p.z_centers, label="L-Limitation ($L/L+k_L$)", color='gold')
+    ax[3].set_title("Limitation Factors (0-1)")
+    ax[3].set_xlabel("Efficiency (1.0 = Max Growth)")
+    ax[3].legend()
+
+    for a in ax:
+        a.grid(True, alpha=0.3)
+        a.set_ylabel('Depth [m]')
+
+    ax[0].invert_yaxis()
+    plt.tight_layout()
+    plt.show()
+
+# %%
+def convergence(sol, p, seasonal=True):
+    time = sol.t
+    #defining the start and end of the shown results
+    t_end = time[-1]
+    t_start = t_end - 365
+
+    titles = ['Diffusivity ($\kappa$)','Nutrients (N)', 'Phytoplankton (P)', 'Zooplankton (Z)', 'Detritus (D)', 'Oxygen (O2)']
+    #setting a maximum value for each state variable
+
+    fig, axes = plt.subplots(6, 1, figsize=(10, 25), sharex=True)
+    #extracting diffusivity data for all time steps
+    kappa_data = np.zeros((len(p.z_interfaces), len(time)))
+
+    for t_idx, t in enumerate(time):
+        if seasonal==True:
+            k, _ = kappa_seasonal(t, p)
+            kappa_data[:, t_idx] = k
+        else:
+            k = 0.5 * (1 - np.tanh((p.z_interfaces - p.zmix) / p.zetamix))*(p.Ksurface-p.Kbottom)+p.Kbottom
+            kappa_data[:, t_idx] = k
+
+    #extracting data for NPZDO
+    for i in range(6):
+        #selecting the specific subplot for species
+        ax = axes[i]
+        #making a mask so the results show only the last year of simulation
+        mask = (time >= t_start) & (time <= t_end)
+        if i == 0:
+            #diffusivity plots
+            plot_data = kappa_data
+            y_coords = p.z_interfaces
+            label = 'm²/day'
+        else:
+        #NPZDO Plots (offset index by 1)
+            species_idx = i - 1
+            plot_data = sol.y[species_idx*p.N : (species_idx+1)*p.N, :]
+            y_coords = p.z_centers
+            label = 'mmol/m³'
+        #calculating maximum value for the map
+        visible_data = plot_data[:, mask]
+        v_max = np.max(visible_data)
+        #prevents division by 0
+        if v_max <= 0:
+            v_max = 1.0
+        #creating the map
+        im = ax.pcolormesh(time, y_coords, plot_data, 
+                        cmap='viridis',
+                        shading='auto',
+                        vmin=0,
+                        vmax=v_max)
+
+        ax.set_xlim(t_start, t_end) #focusing on last year
+        ax.set_title(titles[i], fontweight='bold')
+        ax.set_ylabel('Depth (m)')
+        ax.invert_yaxis()
+        #colorbar for each plot
+        cb = fig.colorbar(im, ax=ax, pad=0.01)
+        if i == 0:
+            cb.set_label('m²/day')
+        else:
+            cb.set_label('mmol/m³')
+
+    axes[-1].set_xlabel('Time (days)')
+    plt.tight_layout()
+    plt.show()
+
+# %%
+check_conservation(p)
+
+# %%
+y0_water = np.concatenate([
+    np.full(p.N, 50.0), #N
+    np.full(p.N, p.P0), #P
+    np.full(p.N, p.Z0), #Z
+    np.full(p.N, 0.0), #D
+    np.full(p.N, p.O2_atm) #O
+])
+y0_sed =np.array([
+    5.0, #Nsed
+    1.0 #Dsed
+])
+y0 = np.concatenate([y0_water, y0_sed])
+
+# %%
+sol = simulation(y0, p, days=1095)
+
+# %%
+convergence(sol,p)
+
+# %%
+#simulation for winter
+nitrogen_conc(sol, p, 'winter', day=20+730)
+#simulation for spring
+nitrogen_conc(sol, p, 'spring', day=80+730)
+#simulation for summer
+nitrogen_conc(sol, p, 'summer', day=190+730)
+#simulation for autumn
+nitrogen_conc(sol, p, 'autumn', day=290+730)
+
+# %%
+p.mZ = 0.1
+sol2 = simulation(y0, p, days=730, seasonal=False)
+
+# %%
+convergence(sol2, p, seasonal=False)
+
+# %%
+nitrogen_conc(sol2, p, day = 350, title="Summer simulation", seasonal=False)
+
+
